@@ -8621,7 +8621,6 @@ function buildTree(data) {
   let contextHash = 0, lookAhead = 0;
   function takeNode(parentStart, minPos, children3, positions2, inRepeat, depth) {
     let { id, start, end, size } = cursor;
-    let lookAheadAtStart = lookAhead, contextAtStart = contextHash;
     if (size < 0) {
       cursor.next();
       if (size == -1) {
@@ -8649,6 +8648,7 @@ function buildTree(data) {
       node = new TreeBuffer(data2, end - buffer2.start, nodeSet);
       startPos = buffer2.start - parentStart;
     } else {
+      let lookAheadAtStart = lookAhead, contextAtStart = contextHash;
       let endPos = cursor.pos - size;
       cursor.next();
       let localChildren = [], localPositions = [];
@@ -8657,7 +8657,7 @@ function buildTree(data) {
       while (cursor.pos > endPos) {
         if (localInRepeat >= 0 && cursor.id == localInRepeat && cursor.size >= 0) {
           if (cursor.end <= lastEnd - maxBufferLength) {
-            makeRepeatLeaf(localChildren, localPositions, start, lastGroup, cursor.end, lastEnd, localInRepeat, groupLookAhead, contextAtStart);
+            makeRepeatLeaf(localChildren, localPositions, start, lastGroup, cursor.end, lastEnd, localInRepeat, groupLookAhead, contextHash);
             lastGroup = localChildren.length;
             lastEnd = cursor.end;
             groupLookAhead = lookAhead;
@@ -8666,15 +8666,22 @@ function buildTree(data) {
         } else if (depth > 2500) {
           takeFlatNode(start, endPos, localChildren, localPositions);
         } else {
+          if (localInRepeat >= 0 && cursor.size == -1 && reused[cursor.id].type == nodeSet.types[localInRepeat]) {
+            if (lastGroup < localChildren.length)
+              makeRepeatLeaf(localChildren, localPositions, start, lastGroup, cursor.end, lastEnd, localInRepeat, groupLookAhead, contextHash);
+            lastGroup = localChildren.length + 1;
+            lastEnd = cursor.start;
+            groupLookAhead = lookAhead;
+          }
           takeNode(start, endPos, localChildren, localPositions, localInRepeat, depth + 1);
         }
       }
       if (localInRepeat >= 0 && lastGroup > 0 && lastGroup < localChildren.length)
-        makeRepeatLeaf(localChildren, localPositions, start, lastGroup, start, lastEnd, localInRepeat, groupLookAhead, contextAtStart);
+        makeRepeatLeaf(localChildren, localPositions, start, lastGroup, start, lastEnd, localInRepeat, groupLookAhead, contextHash);
       localChildren.reverse();
       localPositions.reverse();
       if (localInRepeat > -1 && lastGroup > 0) {
-        let make = makeBalanced(type, contextAtStart);
+        let make = makeBalanced(type);
         node = balanceRange(type, localChildren, localPositions, 0, localChildren.length, 0, end - start, make, make);
       } else {
         node = makeTree(type, localChildren, localPositions, end - start, lookAheadAtStart - end, contextAtStart);
@@ -8713,8 +8720,9 @@ function buildTree(data) {
       positions2.push(start - parentStart);
     }
   }
-  function makeBalanced(type, contextHash2) {
+  function makeBalanced(type) {
     return (children3, positions2, length2) => {
+      var _a2;
       let lookAhead2 = 0, lastI = children3.length - 1, last, lookAheadProp;
       if (lastI >= 0 && (last = children3[lastI]) instanceof Tree) {
         if (!lastI && last.type == type && last.length == length2)
@@ -8722,6 +8730,12 @@ function buildTree(data) {
         if (lookAheadProp = last.prop(NodeProp.lookAhead))
           lookAhead2 = positions2[lastI] + last.length + lookAheadProp - length2;
       }
+      let contextHash2 = 0;
+      for (let i = 0; i < children3.length; i++)
+        if (children3[i] instanceof Tree) {
+          contextHash2 = (_a2 = children3[i].prop(NodeProp.contextHash)) !== null && _a2 !== void 0 ? _a2 : 0;
+          break;
+        }
       return makeTree(type, children3, positions2, length2, lookAhead2, contextHash2);
     };
   }
@@ -9125,7 +9139,7 @@ var Stack = class _Stack {
       /* size == -1 means this is a reused value */
     );
     if (this.curContext)
-      this.updateContext(this.curContext.tracker.reuse(this.curContext.context, value, this, this.p.stream.reset(this.pos - value.length)));
+      this.updateContext(this.curContext.tracker.reuse(this.curContext.context, value, this, this.p.stream, this.pos - value.length));
   }
   // Split the stack. Due to the buffer sharing and the fact
   // that `this.stack` tends to stay quite shallow, this isn't very
@@ -9345,11 +9359,11 @@ var Stack = class _Stack {
   }
   shiftContext(term, start) {
     if (this.curContext)
-      this.updateContext(this.curContext.tracker.shift(this.curContext.context, term, this, this.p.stream.reset(start)));
+      this.updateContext(this.curContext.tracker.shift(this.curContext.context, term, this, this.p.stream, start));
   }
   reduceContext(term, start) {
     if (this.curContext)
-      this.updateContext(this.curContext.tracker.reduce(this.curContext.context, term, this, this.p.stream.reset(start)));
+      this.updateContext(this.curContext.tracker.reduce(this.curContext.context, term, this, this.p.stream, start));
   }
   /**
   @internal
@@ -9759,6 +9773,21 @@ var LocalTokenGroup = class {
   }
 };
 LocalTokenGroup.prototype.contextual = TokenGroup.prototype.fallback = TokenGroup.prototype.extend = false;
+var ExternalTokenizer = class {
+  /**
+  Create a tokenizer. The first argument is the function that,
+  given an input stream, scans for the types of tokens it
+  recognizes at the stream's position, and calls
+  [`acceptToken`](#lr.InputStream.acceptToken) when it finds
+  one.
+  */
+  constructor(token, options = {}) {
+    this.token = token;
+    this.contextual = !!options.contextual;
+    this.fallback = !!options.fallback;
+    this.extend = !!options.extend;
+  }
+};
 function readToken(data, input, stack, group, precTable, precOffset) {
   let state = 0, groupMask = 1 << group, { dialect } = stack.p.parser;
   scan: for (; ; ) {
@@ -9877,6 +9906,8 @@ var FragmentCursor = class {
         this.nextFragment();
         return null;
       }
+      if (pos < this.safeFrom)
+        return null;
       let top = this.trees[last], index = this.index[last];
       if (index == top.children.length) {
         this.trees.pop();
@@ -9901,8 +9932,6 @@ var FragmentCursor = class {
             }
             if (start == pos)
               return next;
-          } else if (start == pos) {
-            return null;
           }
         }
         this.index[last]++;
@@ -11291,43 +11320,81 @@ var classHighlighter = tagHighlighter([
 ]);
 
 // node_modules/@prometheus-io/lezer-promql/dist/index.es.js
-var inf$1 = 188;
-var nan$1 = 189;
-var Bool$1 = 1;
-var Ignoring$1 = 2;
-var On$1 = 3;
-var GroupLeft$1 = 4;
-var GroupRight$1 = 5;
-var Offset$1 = 6;
-var Atan2$1 = 7;
-var Avg$1 = 8;
-var Bottomk$1 = 9;
-var Count$1 = 10;
-var CountValues$1 = 11;
-var Group$1 = 12;
-var Max$1 = 13;
-var Min$1 = 14;
-var Quantile$1 = 15;
-var LimitK$1 = 16;
-var LimitRatio$1 = 17;
-var Stddev$1 = 18;
-var Stdvar$1 = 19;
-var Sum$1 = 20;
-var Topk$1 = 21;
-var By$1 = 22;
-var Without$1 = 23;
-var And$1 = 24;
-var Or$1 = 25;
-var Unless$1 = 26;
-var StartFn$1 = 27;
-var EndFn$1 = 28;
-var AtStart$1 = 29;
-var AtEnd$1 = 30;
-var Smoothed$1 = 31;
-var Anchored$1 = 32;
-var Fill$1 = 33;
-var FillLeft$1 = 34;
-var FillRight$1 = 35;
+var Identifier$1 = 1;
+var LabelName$1 = 2;
+var GroupingLabelName$1 = 3;
+var inf$1 = 193;
+var nan$1 = 194;
+var Bool$1 = 4;
+var Ignoring$1 = 5;
+var On$1 = 6;
+var GroupLeft$1 = 7;
+var GroupRight$1 = 8;
+var Offset$1 = 9;
+var Atan2$1 = 10;
+var BitAnd$1 = 11;
+var BitOr$1 = 12;
+var BitXor$1 = 13;
+var Avg$1 = 14;
+var Bottomk$1 = 15;
+var Count$1 = 16;
+var CountValues$1 = 17;
+var Group$1 = 18;
+var Max$1 = 19;
+var Min$1 = 20;
+var Quantile$1 = 21;
+var LimitK$1 = 22;
+var LimitRatio$1 = 23;
+var Stddev$1 = 24;
+var Stdvar$1 = 25;
+var Sum$1 = 26;
+var Topk$1 = 27;
+var By$1 = 28;
+var Without$1 = 29;
+var And$1 = 30;
+var Or$1 = 31;
+var Unless$1 = 32;
+var StartFn$1 = 33;
+var EndFn$1 = 34;
+var AtStart$1 = 35;
+var AtEnd$1 = 36;
+var DurationStep$1 = 37;
+var DurationRange$1 = 38;
+var DurationMinOf$1 = 39;
+var DurationMaxOf$1 = 40;
+var Smoothed$1 = 41;
+var Anchored$1 = 42;
+var Fill$1 = 43;
+var FillLeft$1 = 44;
+var FillRight$1 = 45;
+var nameStart = /[\p{L}_]/u;
+function readCodePoint(input) {
+  const first = input.next;
+  if (first >= 55296 && first <= 56319) {
+    const second = input.peek(1);
+    if (second >= 56320 && second <= 57343) {
+      return 65536 + (first - 55296 << 10) + second - 56320;
+    }
+  }
+  return first;
+}
+function isNameStart(ch) {
+  return ch >= 0 && nameStart.test(String.fromCodePoint(ch));
+}
+var names = new ExternalTokenizer(
+  (input, stack) => {
+    const selectorLabel = stack.canShift(LabelName$1);
+    const groupingLabel = stack.canShift(GroupingLabelName$1);
+    let ch = readCodePoint(input);
+    if (!isNameStart(ch) && (selectorLabel || ch !== 58)) return;
+    do {
+      input.advance(ch > 65535 ? 2 : 1);
+      ch = readCodePoint(input);
+    } while (isNameStart(ch) || ch >= 48 && ch <= 57 || ch === 46 || !selectorLabel && ch === 58);
+    input.acceptToken(selectorLabel ? LabelName$1 : groupingLabel ? GroupingLabelName$1 : Identifier$1);
+  },
+  { contextual: true }
+);
 var keywordTokens = {
   inf: inf$1,
   nan: nan$1,
@@ -11339,11 +11406,19 @@ var keywordTokens = {
   offset: Offset$1
 };
 var specializeIdentifier = (value, stack) => {
+  if (/[^\x00-\x7f]/.test(value)) return -1;
   return keywordTokens[value.toLowerCase()] || -1;
 };
 var contextualKeywordTokens = {
+  step: DurationStep$1,
+  range: DurationRange$1,
+  min_of: DurationMinOf$1,
+  max_of: DurationMaxOf$1,
   avg: Avg$1,
   atan2: Atan2$1,
+  bitand: BitAnd$1,
+  bitor: BitOr$1,
+  bitxor: BitXor$1,
   bottomk: Bottomk$1,
   count: Count$1,
   count_values: CountValues$1,
@@ -11369,6 +11444,7 @@ var contextualKeywordTokens = {
   fill_right: FillRight$1
 };
 var extendIdentifier = (value, stack) => {
+  if (/[^\x00-\x7f]/.test(value)) return -1;
   if (value === "start" && stack.canShift(StartFn$1)) {
     return StartFn$1;
   }
@@ -11394,36 +11470,36 @@ var promQLHighLight = styleTags({
   NumberDurationLiteral: tags.number,
   NumberDurationLiteralInDurationContext: tags.number,
   Identifier: tags.variableName,
-  "Abs Absent AbsentOverTime Acos Acosh Asin Asinh Atan Atanh AvgOverTime Ceil Changes Clamp ClampMax ClampMin Cos Cosh CountOverTime DaysInMonth DayOfMonth DayOfWeek DayOfYear Deg Delta Deriv EndFn Exp Floor HistogramAvg HistogramCount HistogramFraction HistogramQuantile HistogramSum DoubleExponentialSmoothing Hour Idelta Increase Irate LabelReplace LabelJoin LastOverTime Ln Log10 Log2 MaxOverTime MinOverTime Minute Month Pi PredictLinear PresentOverTime QuantileOverTime Rad Range Rate Resets Round Scalar Sgn Sin Sinh Sort SortDesc SortByLabel SortByLabelDesc Sqrt StartFn Step StddevOverTime StdvarOverTime SumOverTime Tan Tanh Time Timestamp Vector Year": tags.function(tags.variableName),
-  "Avg Bottomk Count Count_values Group LimitK LimitRatio Max Min Quantile Stddev Stdvar Sum Topk": tags.operatorKeyword,
-  "AtModifierPreprocessors By Without Bool On Ignoring GroupLeft GroupRight Offset Smoothed Anchored": tags.modifier,
+  "Abs Absent AbsentOverTime Acos Acosh Asin Asinh Atan Atanh AvgOverTime Ceil Changes Clamp ClampMax ClampMin Cos Cosh CountOverTime DaysInMonth DayOfMonth DayOfWeek DayOfYear Deg Delta Deriv EndFn Exp FirstOverTime Floor HistogramAvg HistogramCount HistogramFraction HistogramQuantile HistogramQuantiles HistogramStdDev HistogramStdVar HistogramSum DoubleExponentialSmoothing Hour Idelta Increase Info Integral Irate LabelReplace LabelJoin LastOverTime Ln Log10 Log2 MadOverTime MaxOverTime MinOverTime Minute Month Pi PredictLinear PresentOverTime QuantileOverTime Rad Range Rate Resets Round Scalar Sgn Sin Sinh Sort SortDesc SortByLabel SortByLabelDesc Sqrt StartFn StartTimestamp Step StddevOverTime StdvarOverTime SumOverTime Tan Tanh Time Timestamp TsOfFirstOverTime TsOfMaxOverTime TsOfMinOverTime TsOfLastOverTime Vector Year": tags.function(tags.variableName),
+  "Avg Bottomk Count CountValues Group LimitK LimitRatio Max Min Quantile Stddev Stdvar Sum Topk": tags.operatorKeyword,
+  "AtModifierPreprocessors By Without Bool On Ignoring GroupLeft GroupRight Fill FillLeft FillRight Offset Smoothed Anchored": tags.modifier,
   "DurationExpr/DurationStep DurationExpr/DurationRange DurationExpr/DurationMinOf DurationExpr/DurationMaxOf OffsetDurationExpr/DurationStep OffsetDurationExpr/DurationRange OffsetDurationExpr/DurationMinOf OffsetDurationExpr/DurationMaxOf": tags.function(tags.variableName),
   "And Unless Or": tags.logicOperator,
-  "Sub Add Mul Mod Div Atan2 Eql Neq Lte Lss Gte Gtr EqlRegex EqlSingle NeqRegex Pow At": tags.operator,
+  "Sub Add Mul Mod Div Atan2 BitAnd BitOr BitXor Eql Neq Lte Lss Gte Gtr TrimUpper TrimLower EqlRegex EqlSingle NeqRegex Pow At": tags.operator,
   UnaryOp: tags.arithmeticOperator,
   "( )": tags.paren,
   "[ ]": tags.squareBracket,
   "{ }": tags.brace,
   "\u26A0": tags.invalid
 });
-var spec_Identifier = { __proto__: null, absent_over_time: 401, absent: 403, abs: 405, acos: 407, acosh: 409, asin: 411, asinh: 413, atan: 415, atanh: 417, avg_over_time: 419, ceil: 421, changes: 423, clamp: 425, clamp_max: 427, clamp_min: 429, cos: 431, cosh: 433, count_over_time: 435, days_in_month: 437, day_of_month: 439, day_of_week: 441, day_of_year: 443, deg: 445, delta: 447, deriv: 449, exp: 451, first_over_time: 453, floor: 455, histogram_count: 457, histogram_fraction: 459, histogram_quantile: 461, histogram_quantiles: 463, histogram_stddev: 465, histogram_stdvar: 467, histogram_sum: 469, histogram_avg: 471, double_exponential_smoothing: 473, hour: 475, idelta: 477, increase: 479, info: 481, irate: 483, label_replace: 485, label_join: 487, last_over_time: 489, ln: 491, log10: 493, log2: 495, mad_over_time: 497, max_over_time: 499, min_over_time: 501, ts_of_first_over_time: 503, ts_of_max_over_time: 505, ts_of_min_over_time: 507, ts_of_last_over_time: 509, minute: 511, month: 513, pi: 515, predict_linear: 517, present_over_time: 519, quantile_over_time: 521, rad: 523, rate: 525, resets: 527, round: 529, scalar: 531, sgn: 533, sin: 535, sinh: 537, sort: 539, sort_desc: 541, sort_by_label: 543, sort_by_label_desc: 545, start_timestamp: 547, range: 549, step: 551, sqrt: 553, stddev_over_time: 555, stdvar_over_time: 557, sum_over_time: 559, tan: 561, tanh: 563, timestamp: 565, time: 567, vector: 569, year: 571, min_of: 575, max_of: 577 };
+var spec_Identifier = { __proto__: null, absent_over_time: 411, absent: 413, abs: 415, acos: 417, acosh: 419, asin: 421, asinh: 423, atan: 425, atanh: 427, avg_over_time: 429, ceil: 431, changes: 433, clamp: 435, clamp_max: 437, clamp_min: 439, cos: 441, cosh: 443, count_over_time: 445, days_in_month: 447, day_of_month: 449, day_of_week: 451, day_of_year: 453, deg: 455, delta: 457, deriv: 459, exp: 461, first_over_time: 463, floor: 465, histogram_count: 467, histogram_fraction: 469, histogram_quantile: 471, histogram_quantiles: 473, histogram_stddev: 475, histogram_stdvar: 477, histogram_sum: 479, histogram_avg: 481, double_exponential_smoothing: 483, hour: 485, idelta: 487, increase: 489, info: 491, integral: 493, irate: 495, label_replace: 497, label_join: 499, last_over_time: 501, ln: 503, log10: 505, log2: 507, mad_over_time: 509, max_over_time: 511, min_over_time: 513, ts_of_first_over_time: 515, ts_of_max_over_time: 517, ts_of_min_over_time: 519, ts_of_last_over_time: 521, minute: 523, month: 525, pi: 527, predict_linear: 529, present_over_time: 531, quantile_over_time: 533, rad: 535, rate: 537, resets: 539, round: 541, scalar: 543, sgn: 545, sin: 547, sinh: 549, sort: 551, sort_desc: 553, sort_by_label: 555, sort_by_label_desc: 557, start_timestamp: 559, range: 561, step: 563, sqrt: 565, stddev_over_time: 567, stdvar_over_time: 569, sum_over_time: 571, tan: 573, tanh: 575, timestamp: 577, time: 579, vector: 581, year: 583 };
 var parser = LRParser.deserialize({
   version: 14,
-  states: "BnOYQPOOO(gQPOOOOQO'#DT'#DTO(lQPO'#DSOOQO'#Db'#DbO(wQPO'#FqQ0_QQOOOOQO'#Ds'#DsO(rQPO'#DrOYQPO'#F{OYQPO'#F}O1xQSO'#GPO2TQQO'#GOOOQO'#GO'#GOOOQO'#Gd'#GdOOQO'#Dt'#DtOOQO'#Dv'#DvOOQO'#Dw'#DwOOQO'#Dx'#DxOOQO'#Dy'#DyOOQO'#Dz'#DzOOQO'#D{'#D{OOQO'#D|'#D|OOQO'#D}'#D}OOQO'#EO'#EOOOQO'#EP'#EPOOQO'#EQ'#EQOOQO'#ER'#EROOQO'#ES'#ESOOQO'#ET'#ETOOQO'#EU'#EUOOQO'#EV'#EVOOQO'#EW'#EWOOQO'#EX'#EXOOQO'#EY'#EYOOQO'#EZ'#EZOOQO'#E['#E[OOQO'#E]'#E]OOQO'#E^'#E^OOQO'#E_'#E_OOQO'#E`'#E`OOQO'#Ea'#EaOOQO'#Eb'#EbOOQO'#Ec'#EcOOQO'#Ed'#EdOOQO'#Ee'#EeOOQO'#Ef'#EfOOQO'#Eg'#EgOOQO'#Eh'#EhOOQO'#Ei'#EiOOQO'#Ej'#EjOOQO'#Ek'#EkOOQO'#El'#ElOOQO'#Em'#EmOOQO'#En'#EnOOQO'#Eo'#EoOOQO'#Ep'#EpOOQO'#Eq'#EqOOQO'#Er'#ErOOQO'#Es'#EsOOQO'#Et'#EtOOQO'#Eu'#EuOOQO'#Ev'#EvOOQO'#Ew'#EwOOQO'#Ex'#ExOOQO'#Ey'#EyOOQO'#Ez'#EzOOQO'#E{'#E{OOQO'#E|'#E|OOQO'#E}'#E}OOQO'#FO'#FOOOQO'#FP'#FPOOQO'#FQ'#FQOOQO'#FR'#FROOQO'#FS'#FSOOQO'#FT'#FTOOQO'#FU'#FUOOQO'#FV'#FVOOQO'#FW'#FWOOQO'#FX'#FXOOQO'#FY'#FYOOQO'#FZ'#FZOOQO'#F['#F[OOQO'#F]'#F]OOQO'#F^'#F^OOQO'#F_'#F_OOQO'#F`'#F`OOQO'#Fa'#FaOOQO'#Fb'#FbOOQO'#Fc'#FcOOQO'#Fd'#FdOOQO'#Fe'#FeOOQO'#Ff'#FfOOQO'#Fg'#FgOOQO'#Fh'#FhOOQO'#Fi'#FiOOQO'#Fj'#FjOOQO'#Fk'#FkOOQO'#Fl'#FlOOQO'#Fm'#FmOOQO'#Fn'#FnQOQPOOO3zQPO'#DUO4PQPO'#DZO(rQPO,59nO4WQQO,59nOOQO,59|,59|O6QQPO,59vO6QQPO,59vO6QQPO,59vO6QQPO,59vO6QQPO,59vO=qQPO,5<ZO>cQPO,5<cOOQO,5<e,5<eOOQO,5<f,5<fO?fQPO,5<rOOQO,5:^,5:^O?pQQO,5<gO?wQQO,5<iOOQO'#DX'#DXOAkQPO'#GQOAyQPO,5<kOOQO,5<k,5<kOBVQPO,5<kOOQO,5<j,5<jOB_QSO'#DVOOQO,59p,59pOOQO,59u,59uOBjQQO,59uOOQO1G/Y1G/YOOQO'#D^'#D^O3zQPO'#D_OBtQPO'#DaOByQPO'#DcOCOQPO'#DdOOQO'#D`'#D`OJbQPO'#D`OJiQPO'#D`OOQO'#Gh'#GhOJpQPO'#GhO!$WQPO'#GhOYQPO1G/bOYQPO1G/bOYQPO1G/bOYQPO1G/bOYQPO1G/bOOQO'#Fq'#FqOOQO'#Fv'#FvO!$bQSO1G1uO=qQPO'#FpOOQO'#Fr'#FrOOQO'#Fs'#FsOOQO'#Ft'#FtOOQO'#Fu'#FuO!$|QPO'#FpO!%RQPO'#FpO=qQPO'#FpOOQO'#Fp'#FpO>cQPO'#FxOOQO1G1}1G1}O!%WQPO'#FxO!%]QPO'#FxO=qQPO'#FxOOQO'#Fx'#FxO!%bQPO'#DbOOQO'#GY'#GYOOQO1G2^1G2^O!%mQPO1G2^OOQO1G2R1G2ROOQO'#GR'#GRO!%rQPO,5<lO!%wQPO,5<qO!%|QSO1G2VO!&XQPO1G2VOOQO1G2V1G2VOOQO,59q,59qO!&aQPO,59qOYQPO'#G]O!&iQPO1G/aOOQO1G/a1G/aO!&qQPO,59yO?TQPO,59{O?TQPO,59}O?TQPO,5:OOOQO,59z,59zOOQO,5=S,5=SO!._QPO,5=SO!7]QQO7+$|O!7mQQO7+$|O!9XQQO7+$|O!9uQQO7+$|O!;jQQO7+$|O=qQPO,5<[O=qQPO,5<[OOQO7+'a7+'aO!<ZQPO7+'nO!<vQSO,5<[O!=QQPO,5<[O=qQPO,5<[O!=kQQO,5<[OOQO,5<d,5<dO!=rQPO,5<dO=qQPO,5<dO!=wQQO,5<dO!>OQPO7+'xOOQO1G2W1G2WOOQO1G2]1G2]O!>TQPO,5<xOOQO,5<x,5<xOOQO7+'q7+'qO!>iQSO7+'qOOQO-E:[-E:[O!>tQSO1G/]O!?PQPO1G/]OOQO1G/]1G/]O!?XQQO,5<wOOQO-E:Z-E:ZOOQO7+${7+${O!?cQPO1G/eO!FyQPO1G/gO!GOQPO1G/iO!GTQPO1G/jOOQO1G2n1G2nO!GnQSO1G1vO!GxQSO1G1vO!HdQQO<<KYOOQO<<KY<<KYOOQO1G1v1G1vO!HkQQO1G1vO!HrQQO,5<[OOQO1G2O1G2OO!IPQQO1G2OOOQO<<Kd<<KdOOQO<<K]<<K]P!IWQSO'#G^OOQO,5<v,5<vOOQO7+$w7+$wO!I`QSO7+$wOOQO-E:Y-E:YOOQO7+%P7+%POOQO7+%R7+%ROOQO7+%T7+%TOOQO7+%U7+%UOOQOAN@tAN@tO=qQPO7+'bO!IkQQO1G1vO!IxQQO1G1vO=qQPO7+'jOOQO<<Hc<<HcP!JgQSO'#G[O!JoQQO<<J|O!JvQQO<<KUOOQOAN@hAN@hOOQOAN@pAN@pO=qQPO'#FpO=qQPO,5<[O=qQPO,5<[",
-  stateData: "!J}~O%VOStOS~OWQOXQOYQOZQO[QO]QO^QO_QO`QOaQObQOcQOdQOeQOkVOlVO|^O!i[O%SSO%TSO%XXO%]TO%^TO%_SO%`_O%a`O%baO%cbO%dcO%edO%feO%gfO%hgO%ihO%jiO%kjO%lkO%mlO%nmO%onO%poO%qpO%rqO%srO%tsO%utO%vuO%wvO%xwO%yxO%zyO%{zO%|{O%}|O&O}O&P!OO&Q!PO&R!QO&S!RO&T!SO&U!TO&V!UO&W!VO&X!WO&Y!XO&Z!YO&[!ZO&]![O&^!]O&_!^O&`!_O&a!`O&b!aO&c!bO&d!cO&e!dO&f!eO&g!fO&h!gO&i!hO&j!iO&k!jO&l!kO&m!lO&n!mO&o!nO&p!oO&q!pO&r!qO&s!rO&t!sO&u!tO&v!uO&w!vO&x!wO&y!xO&z!yO&{!zO&|!{O&}!|O'O!}O'P#OO'Q#PO'R#QO'S#RO'T#SO'U#TO'V#UO'W#VO'X#WO'_ZO~O!i#XO~Of#YOg#YO%X#ZO~O%S#^O%T#^O%_#^OW$eXX$eXY$eXZ$eX[$eX]$eX^$eX_$eX`$eXa$eXb$eXc$eXd$eXe$eXk$eXl$eX|$eX!i$eX%S$eX%T$eX%X$eX%]$eX%^$eX%_$eX%`$eX%a$eX%b$eX%c$eX%d$eX%e$eX%f$eX%g$eX%h$eX%i$eX%j$eX%k$eX%l$eX%m$eX%n$eX%o$eX%p$eX%q$eX%r$eX%s$eX%t$eX%u$eX%v$eX%w$eX%x$eX%y$eX%z$eX%{$eX%|$eX%}$eX&O$eX&P$eX&Q$eX&R$eX&S$eX&T$eX&U$eX&V$eX&W$eX&X$eX&Y$eX&Z$eX&[$eX&]$eX&^$eX&_$eX&`$eX&a$eX&b$eX&c$eX&d$eX&e$eX&f$eX&g$eX&h$eX&i$eX&j$eX&k$eX&l$eX&m$eX&n$eX&o$eX&p$eX&q$eX&r$eX&s$eX&t$eX&u$eX&v$eX&w$eX&x$eX&y$eX&z$eX&{$eX&|$eX&}$eX'O$eX'P$eX'Q$eX'R$eX'S$eX'T$eX'U$eX'V$eX'W$eX'X$eX'_$eX~OU#eOV#_Oh#bOi#cOj#bOo#gOp#fO!P#_O!X#_O!Y#_O!Z#_O![#`O!]#`O!^#aO!_#aO!`#aO!a#aO!b#aO!c#aO!d#aO!e#aO${#hO'Y#dO~Oz#mO|#lO'`#oO~O'_ZOU$rXV$rXh$rXi$rXj$rXo$rXp$rX!P$rX!X$rX!Y$rX!Z$rX![$rX!]$rX!^$rX!_$rX!`$rX!a$rX!b$rX!c$rX!d$rX!e$rX${$rX%R$rX'Y$rX%Z$rX%Y$rX~O%X#rO~O%Z#tO~PYOf#YOg#YOUvaVvahvaivajvaovapva!Pva!Xva!Yva!Zva![va!]va!^va!_va!`va!ava!bva!cva!dva!eva${va%Rva'Yva%Zva%Yva~OP#wOQ#xOR#xOq#yOr#zOs#{OW%[PX%[PY%[PZ%[P[%[P]%[P^%[P_%[P`%[Pa%[Pb%[Pc%[Pd%[Pe%[Pk%[Pl%[P|%[P!i%[P%S%[P%T%[P%X%[P%]%[P%^%[P%_%[P%`%[P%a%[P%b%[P%c%[P%d%[P%e%[P%f%[P%g%[P%h%[P%i%[P%j%[P%k%[P%l%[P%m%[P%n%[P%o%[P%p%[P%q%[P%r%[P%s%[P%t%[P%u%[P%v%[P%w%[P%x%[P%y%[P%z%[P%{%[P%|%[P%}%[P&O%[P&P%[P&Q%[P&R%[P&S%[P&T%[P&U%[P&V%[P&W%[P&X%[P&Y%[P&Z%[P&[%[P&]%[P&^%[P&_%[P&`%[P&a%[P&b%[P&c%[P&d%[P&e%[P&f%[P&g%[P&h%[P&i%[P&j%[P&k%[P&l%[P&m%[P&n%[P&o%[P&p%[P&q%[P&r%[P&s%[P&t%[P&u%[P&v%[P&w%[P&x%[P&y%[P&z%[P&{%[P&|%[P&}%[P'O%[P'P%[P'Q%[P'R%[P'S%[P'T%[P'U%[P'V%[P'W%[P'X%[P'_%[P~O%S$YO%T$YO%X$cO%]$XO%^$XO%_$YO&|$^O&}$]O'Z$_O'[$`O~O%S$YO%T$YO%X$iO%]$XO%^$XO%_$YO&|$^O&}$]O'Z$_O'[$`O~O%SSO%TSO%]$kO%^$kO%_SO~Om$lOn$lO~P?TO%Z$oO~P0_O!P#_OU$qaV$qah$qai$qaj$qao$qap$qa!X$qa!Y$qa!Z$qa![$qa!]$qa!^$qa!_$qa!`$qa!a$qa!b$qa!c$qa!d$qa!e$qa${$qa%R$qa'Y$qa%Z$qa%Y$qa~O!e$pO$v$pO$w$pO$x$pO~O!e$pO$v$pO$w$pO$x$pO%Y$sO'`$uO~Oz$wO|#lO%Z$vO~O%Y$xO%Z$zO~P0_O%X$|O~O%X$}O~O%X%OO~OW!SXX!SXY!SXZ!SX[!SX]!SX^!SX_!SX`!SXa!SXb!SXc!SXd!SXe!SXk!SXl!SX|!SX!i!SX%S!SX%T!SX%X!SX%]!SX%^!SX%_!SX%`!SX%a!SX%b!SX%c!SX%d!SX%e!SX%f!SX%g!SX%h!SX%i!SX%j!SX%k!SX%l!SX%m!SX%n!SX%o!SX%p!SX%q!SX%r!SX%s!SX%t!SX%u!SX%v!SX%w!SX%x!SX%y!SX%z!SX%{!SX%|!SX%}!SX&O!SX&P!SX&Q!SX&R!SX&S!SX&T!SX&U!SX&V!SX&W!SX&X!SX&Y!SX&Z!SX&[!SX&]!SX&^!SX&_!SX&`!SX&a!SX&b!SX&c!SX&d!SX&e!SX&f!SX&g!SX&h!SX&i!SX&j!SX&k!SX&l!SX&m!SX&n!SX&o!SX&p!SX&q!SX&r!SX&s!SX&t!SX&u!SX&v!SX&w!SX&x!SX&y!SX&z!SX&{!SX&|!SX&}!SX'O!SX'P!SX'Q!SX'R!SX'S!SX'T!SX'U!SX'V!SX'W!SX'X!SX'_!SX~Os#{O~PCTOr#zO~PCTOq#yOr#zOs#{OW%[XX%[XY%[XZ%[X[%[X]%[X^%[X_%[X`%[Xa%[Xb%[Xc%[Xd%[Xe%[Xk%[Xl%[X|%[X!i%[X%S%[X%T%[X%X%[X%]%[X%^%[X%_%[X%`%[X%a%[X%b%[X%c%[X%d%[X%e%[X%f%[X%g%[X%h%[X%i%[X%j%[X%k%[X%l%[X%m%[X%n%[X%o%[X%p%[X%q%[X%r%[X%s%[X%t%[X%u%[X%v%[X%w%[X%x%[X%y%[X%z%[X%{%[X%|%[X%}%[X&O%[X&P%[X&Q%[X&R%[X&S%[X&T%[X&U%[X&V%[X&W%[X&X%[X&Y%[X&Z%[X&[%[X&]%[X&^%[X&_%[X&`%[X&a%[X&b%[X&c%[X&d%[X&e%[X&f%[X&g%[X&h%[X&i%[X&j%[X&k%[X&l%[X&m%[X&n%[X&o%[X&p%[X&q%[X&r%[X&s%[X&t%[X&u%[X&v%[X&w%[X&x%[X&y%[X&z%[X&{%[X&|%[X&}%[X'O%[X'P%[X'Q%[X'R%[X'S%[X'T%[X'U%[X'V%[X'W%[X'X%[X'_%[X~OQ#xOR#xO~PJpO!P%XO!X%XO!Y%XO!Z%XO![%YO!]%YO']%ZO'^%[O~O%X%^O~O%X%_O~O%X%bO~O%X%cO~O%S#^O%T#^O%_#^O~O%X%eO~O|%fO~O|%gO~Oz#mO|#lO'`%jO~O%Y%kO'`%jO~O%Y%mO%Z%oO~O%Y$xO%Z%rO~OS%sOT%sOW!RaX!RaY!RaZ!Ra[!Ra]!Ra^!Ra_!Ra`!Raa!Rab!Rac!Rad!Rae!Rak!Ral!Raq!Rar!Ras!Ra|!Ra!i!Ra%S!Ra%T!Ra%X!Ra%]!Ra%^!Ra%_!Ra%`!Ra%a!Ra%b!Ra%c!Ra%d!Ra%e!Ra%f!Ra%g!Ra%h!Ra%i!Ra%j!Ra%k!Ra%l!Ra%m!Ra%n!Ra%o!Ra%p!Ra%q!Ra%r!Ra%s!Ra%t!Ra%u!Ra%v!Ra%w!Ra%x!Ra%y!Ra%z!Ra%{!Ra%|!Ra%}!Ra&O!Ra&P!Ra&Q!Ra&R!Ra&S!Ra&T!Ra&U!Ra&V!Ra&W!Ra&X!Ra&Y!Ra&Z!Ra&[!Ra&]!Ra&^!Ra&_!Ra&`!Ra&a!Ra&b!Ra&c!Ra&d!Ra&e!Ra&f!Ra&g!Ra&h!Ra&i!Ra&j!Ra&k!Ra&l!Ra&m!Ra&n!Ra&o!Ra&p!Ra&q!Ra&r!Ra&s!Ra&t!Ra&u!Ra&v!Ra&w!Ra&x!Ra&y!Ra&z!Ra&{!Ra&|!Ra&}!Ra'O!Ra'P!Ra'Q!Ra'R!Ra'S!Ra'T!Ra'U!Ra'V!Ra'W!Ra'X!Ra'_!Ra~Oq#yOr#zOs#{OW%[aX%[aY%[aZ%[a[%[a]%[a^%[a_%[a`%[aa%[ab%[ac%[ad%[ae%[ak%[al%[a|%[a!i%[a%S%[a%T%[a%X%[a%]%[a%^%[a%_%[a%`%[a%a%[a%b%[a%c%[a%d%[a%e%[a%f%[a%g%[a%h%[a%i%[a%j%[a%k%[a%l%[a%m%[a%n%[a%o%[a%p%[a%q%[a%r%[a%s%[a%t%[a%u%[a%v%[a%w%[a%x%[a%y%[a%z%[a%{%[a%|%[a%}%[a&O%[a&P%[a&Q%[a&R%[a&S%[a&T%[a&U%[a&V%[a&W%[a&X%[a&Y%[a&Z%[a&[%[a&]%[a&^%[a&_%[a&`%[a&a%[a&b%[a&c%[a&d%[a&e%[a&f%[a&g%[a&h%[a&i%[a&j%[a&k%[a&l%[a&m%[a&n%[a&o%[a&p%[a&q%[a&r%[a&s%[a&t%[a&u%[a&v%[a&w%[a&x%[a&y%[a&z%[a&{%[a&|%[a&}%[a'O%[a'P%[a'Q%[a'R%[a'S%[a'T%[a'U%[a'V%[a'W%[a'X%[a'_%[a~O!P#_OU!Oqh!Oqi!Oqj!Oqo!Oqp!Oq![!Oq!]!Oq!^!Oq!_!Oq!`!Oq!a!Oq!b!Oq!c!Oq!d!Oq!e!Oq${!Oq%R!Oq'Y!Oq%Z!Oq%Y!Oq~OV!Oq!X!Oq!Y!Oq!Z!Oq~P!5uOV#_O!X#_O!Y#_O!Z#_O~P!5uOV#_O!P#_O!X#_O!Y#_O!Z#_O![#`O!]#`OU!Oqh!Oqi!Oqj!Oqo!Oqp!Oq${!Oq%R!Oq'Y!Oq%Z!Oq%Y!Oq~O!^!Oq!_!Oq!`!Oq!a!Oq!b!Oq!c!Oq!d!Oq!e!Oq~P!7}O!^#aO!_#aO!`#aO!a#aO!b#aO!c#aO!d#aO!e#aO~P!7}OV#_Oh#bOj#bO!P#_O!X#_O!Y#_O!Z#_O![#`O!]#`O!^#aO!_#aO!`#aO!a#aO!b#aO!c#aO!d#aO!e#aO~OU!Oqi!Oqo!Oqp!Oq${!Oq%R!Oq'Y!Oq%Z!Oq%Y!Oq~P!:cO']%{O~P=qO!X$da!Y$da!Z$da![$da!]$da']$da~O!P%XO'^$da~P!<bO%Z%|O~O!P&jO!X&jO!Y&jO!Z&jO![&kO!]&kO~O%Z%|O~P!=VO%Z&PO~O%Z&PO~P!=VO%Z&RO~O!e$pO$v$pO$w$pO$x$pO%Y%Qa'`%Qa~Oz#mO|#lO'`&SO~Oz&UO|#lO%Z&VO~O%Y&WO%Z&VO~O%Y%Pa%Z%Pa~P0_O%X#rOW!RiX!RiY!RiZ!Ri[!Ri]!Ri^!Ri_!Ri`!Ria!Rib!Ric!Rid!Rie!Rik!Ril!Riq!Rir!Ris!Ri|!Ri!i!Ri%S!Ri%T!Ri%]!Ri%^!Ri%_!Ri%`!Ri%a!Ri%b!Ri%c!Ri%d!Ri%e!Ri%f!Ri%g!Ri%h!Ri%i!Ri%j!Ri%k!Ri%l!Ri%m!Ri%n!Ri%o!Ri%p!Ri%q!Ri%r!Ri%s!Ri%t!Ri%u!Ri%v!Ri%w!Ri%x!Ri%y!Ri%z!Ri%{!Ri%|!Ri%}!Ri&O!Ri&P!Ri&Q!Ri&R!Ri&S!Ri&T!Ri&U!Ri&V!Ri&W!Ri&X!Ri&Y!Ri&Z!Ri&[!Ri&]!Ri&^!Ri&_!Ri&`!Ri&a!Ri&b!Ri&c!Ri&d!Ri&e!Ri&f!Ri&g!Ri&h!Ri&i!Ri&j!Ri&k!Ri&l!Ri&m!Ri&n!Ri&o!Ri&p!Ri&q!Ri&r!Ri&s!Ri&t!Ri&u!Ri&v!Ri&w!Ri&x!Ri&y!Ri&z!Ri&{!Ri&|!Ri&}!Ri'O!Ri'P!Ri'Q!Ri'R!Ri'S!Ri'T!Ri'U!Ri'V!Ri'W!Ri'X!Ri'_!Ri~O%Z&ZO~O%Z&[O~O%Z&]O~O!X$di!Y$di!Z$di![$di!]$di']$di~O!P%XO'^$di~P!GYO!P%XO!X%XO!Y%XO!Z%XO![$di!]$di']$di'^$di~O']&^O~P!=VO%Y&_O~P!=VO!P&jO%Z$da%Y$da~P!<bO%Y&bO~P!=VOz#mO|#lO~Oz&UO|#lO%Z&cO~O!P&jO%Z$di%Y$di~P!GYO!P&jO!X&jO!Y&jO!Z&jO![$di!]$di%Z$di']$di%Y$di~Oz&UO|#lO~O%Z&gO~P!=VO%Z&hO~P!=VO",
-  goto: ".b%]PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP%^%j%v%|P&VP&g%^P&p&w'R'a'k(T(bPPPPPPPPPPPPP%^(o({P({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({({%^)X*T*w*w+]+]+q%^,V%^%^%^%^%^%^,],l,tPPP,l%^P,{P-O-U-[PPPPP-cPPP.Re^OXY#Z$S$T$U$V$W$xeROXY#Z$S$T$U$V$W$xQ#[RR#v#]Q#s#YQ${#xR&Y%sQ#nZQ$w#rU%h$s%k&TV&U%m&W&dQ#]RQ#iWR#v#[Z$R#_#`#a#b#cY$Q#_#`#a#b#cR%R$RY$P#_#`#a#b#cS%Q$Q$RR%w%Ra#|#_#`#a#b#c$Q$R%Rd^OXY#Z$S$T$U$V$W$xQ$m#hQ%t$|Q%u$}R%v%O`#}#_#`#a#b#c$Q$R%RR%P$O`$O#_#`#a#b#c$Q$R%RR%P#}eWOXY#Z$S$T$U$V$W$xeVOXY#Z$S$T$U$V$W$xQ$Z#dQ%]$[Q%`$cQ%d$iQ%x%XQ%y%YQ%z%[Q%}%_Q&O&iQ&Q%cQ&`&jQ&a&kQ&e&_R&f&bdYOXY#Z$S$T$U$V$W$xW$[#d$[%X%YS$e#e$ee&i$c$i%[%_%c&_&b&i&j&kl$a#d$[$c$i%X%Y%[%_%c&_&b&i&j&kT$g#e$el$b#d$[$c$i%X%Y%[%_%c&_&b&i&j&kT$h#e$el$d#d$[$c$i%X%Y%[%_%c&_&b&i&j&kT$j#e$eQ$f#eR%a$ed]OXY#Z$S$T$U$V$W$xR#q[Q#pZV%i$s%k&TQ$q#mT$r#n%hR$n#hQ%n$wR&X%nQ$y#uR%q$yS$t#n#pR%l$tQUOQ#jXQ#kYQ#u#ZQ%S$SQ%T$TQ%U$UQ%V$VQ%W$WR%p$xQ$S#_Q$T#`Q$U#aQ$V#bR$W#c",
-  nodeNames: "\u26A0 Bool Ignoring On GroupLeft GroupRight Offset Atan2 Avg Bottomk Count CountValues Group Max Min Quantile LimitK LimitRatio Stddev Stdvar Sum Topk By Without And Or Unless StartFn EndFn AtStart AtEnd Smoothed Anchored Fill FillLeft FillRight LineComment PromQL AggregateExpr AggregateOp AggregateModifier GroupingLabels LabelName QuotedLabelName StringLiteral FunctionCallBody BinaryExpr Pow BoolModifier MatchingModifierClause FillModifier FillClause NumberDurationLiteral FillLeftClause FillRightClause Mul Div Mod Add Sub Eql Gte Gtr TrimUpper TrimLower Lte Lss Neq FunctionCall FunctionIdentifier AbsentOverTime Identifier Absent Abs Acos Acosh Asin Asinh Atan Atanh AvgOverTime Ceil Changes Clamp ClampMax ClampMin Cos Cosh CountOverTime DaysInMonth DayOfMonth DayOfWeek DayOfYear Deg Delta Deriv Exp FirstOverTime Floor HistogramCount HistogramFraction HistogramQuantile HistogramQuantiles HistogramStdDev HistogramStdVar HistogramSum HistogramAvg DoubleExponentialSmoothing Hour Idelta Increase Info Irate LabelReplace LabelJoin LastOverTime Ln Log10 Log2 MadOverTime MaxOverTime MinOverTime TsOfFirstOverTime TsOfMaxOverTime TsOfMinOverTime TsOfLastOverTime Minute Month Pi PredictLinear PresentOverTime QuantileOverTime Rad Rate Resets Round Scalar Sgn Sin Sinh Sort SortDesc SortByLabel SortByLabelDesc StartTimestamp Range Step Sqrt StddevOverTime StdvarOverTime SumOverTime Tan Tanh Timestamp Time Vector Year MatrixSelector DurationExpr UnaryOp DurationStep DurationRange DurationMinOf DurationMaxOf NumberDurationLiteralInDurationContext OffsetExpr OffsetDurationExpr AnchoredExpr SmoothedExpr ParenExpr SubqueryExpr UnaryExpr VectorSelector LabelMatchers UnquotedLabelMatcher MatchOp EqlSingle EqlRegex NeqRegex QuotedLabelMatcher StepInvariantExpr At AtModifierPreprocessors MetricName",
-  maxTerm: 292,
+  states: "AfOYQROOO(jQROOOOQP'#D_'#D_O(oQRO'#D^OOQP'#Dk'#DkO(zQRO'#FzQ0eQTOOOOQO'#D|'#D|O(uQQO'#D{OYQRO'#GQOYQRO'#GSO2XQRO'#GUO2dQTO'#GTOOQP'#GT'#GTOOQP'#Gi'#GiOOQO'#D}'#D}OOQO'#EO'#EOOOQO'#EP'#EPOOQO'#EQ'#EQOOQO'#ER'#EROOQO'#ES'#ESOOQO'#ET'#ETOOQO'#EU'#EUOOQO'#EV'#EVOOQO'#EW'#EWOOQO'#EX'#EXOOQO'#EY'#EYOOQO'#EZ'#EZOOQO'#E['#E[OOQO'#E]'#E]OOQO'#E^'#E^OOQO'#E_'#E_OOQO'#E`'#E`OOQO'#Ea'#EaOOQO'#Eb'#EbOOQO'#Ec'#EcOOQO'#Ed'#EdOOQO'#Ee'#EeOOQO'#Ef'#EfOOQO'#Eg'#EgOOQO'#Eh'#EhOOQO'#Ei'#EiOOQO'#Ej'#EjOOQO'#Ek'#EkOOQO'#El'#ElOOQO'#Em'#EmOOQO'#En'#EnOOQO'#Eo'#EoOOQO'#Ep'#EpOOQO'#Eq'#EqOOQO'#Er'#ErOOQO'#Es'#EsOOQO'#Et'#EtOOQO'#Eu'#EuOOQO'#Ev'#EvOOQO'#Ew'#EwOOQO'#Ex'#ExOOQO'#Ey'#EyOOQO'#Ez'#EzOOQO'#E{'#E{OOQO'#E|'#E|OOQO'#E}'#E}OOQO'#FO'#FOOOQO'#FP'#FPOOQO'#FQ'#FQOOQO'#FR'#FROOQO'#FS'#FSOOQO'#FT'#FTOOQO'#FU'#FUOOQO'#FV'#FVOOQO'#FW'#FWOOQO'#FX'#FXOOQO'#FY'#FYOOQO'#FZ'#FZOOQO'#F['#F[OOQO'#F]'#F]OOQO'#F^'#F^OOQO'#F_'#F_OOQO'#F`'#F`OOQO'#Fa'#FaOOQO'#Fb'#FbOOQO'#Fc'#FcOOQO'#Fd'#FdOOQO'#Fe'#FeOOQO'#Ff'#FfOOQO'#Fg'#FgOOQO'#Fh'#FhOOQO'#Fi'#FiOOQO'#Fj'#FjOOQO'#Fk'#FkOOQO'#Fl'#FlOOQO'#Fm'#FmOOQO'#Fn'#FnOOQO'#Fo'#FoOOQO'#Fp'#FpOOQO'#Fq'#FqOOQO'#Fr'#FrOOQO'#Fs'#FsOOQO'#Ft'#FtOOQO'#Fu'#FuOOQO'#Fv'#FvOOQO'#Fw'#FwQOQQOOO4dQQO'#D`O4iQRO'#DdO(uQQO,59xO4pQTO,59xOOQP,5:V,5:VO6sQRO,5:PO6sQRO,5:PO6sQRO,5:PO6sQRO,5:PO6sQRO,5:PO>gQRO,5<dO?XQRO,5<hOOQP,5<j,5<jOOQP,5<k,5<kO@[QRO,5<wOOQP,5:g,5:gO@fQTO,5<lO@mQTO,5<nOOQO'#Db'#DbOBjQQO'#GVOBxQQO,5<pOOQP,5<p,5<pOCUQQO,5<pOOQP,5<o,5<oOC^QRO'#DaOOQP,59z,59zOOQP,5:O,5:OOCiQTO,5:OOOQP1G/d1G/dOOQP'#Dg'#DgO4dQQO'#DhOCsQQO'#DjOCxQQO'#DlOC}QQO'#DmOOQP'#Di'#DiOKdQRO'#DiOKkQRO'#DiOOQP'#Gm'#GmOKrQRO'#GmO!%]QRO'#GmOYQRO1G/kOYQRO1G/kOYQRO1G/kOYQRO1G/kOYQRO1G/kOOQP'#Fz'#FzOOQP'#F{'#F{O!%{QSO1G2OO>gQRO'#FyO!&VQQO'#FyO!&[QQO'#FyO>gQRO'#FyOOQO'#Fy'#FyO?XQRO'#F}OOQP1G2S1G2SO!&aQQO'#F}O!&fQQO'#F}O>gQRO'#F}OOQP'#F}'#F}O!&kQRO'#DkOOQO'#G_'#G_OOQP1G2c1G2cO!&vQQO1G2cOOQP1G2W1G2WOOQO'#GW'#GWO!&{QQO,5<qO!'QQQO,5<vO!'VQRO1G2[O!'bQQO1G2[OOQP1G2[1G2[OOQP,59{,59{O!'jQQO,59{OYQRO'#GbO!'rQQO1G/jOOQP1G/j1G/jO!'zQRO,5:SO?yQRO,5:UO?yQRO,5:WO?yQRO,5:XOOQP,5:T,5:TOOQP,5=X,5=XO!/kQRO,5=XO!8lQTO7+%VO!9VQTO7+%VO!;TQTO7+%VO!;qQTO7+%VO!=oQTO7+%VO>gQRO,5<eO>gQRO,5<eOOQP7+'j7+'jO!>`QRO7+'sO!>gQSO,5<eO!?XQQO,5<eO>gQRO,5<eO!?^QSO,5<eOOQP,5<i,5<iO!?eQQO,5<iO>gQRO,5<iO!?jQSO,5<iO!?qQQO7+'}OOQO1G2]1G2]OOQO1G2b1G2bO!?vQQO,5<}OOQO,5<},5<}OOQP7+'v7+'vO!@[QRO7+'vOOQO-E:a-E:aO!@gQRO1G/gO!@rQQO1G/gOOQP1G/g1G/gO!@zQTO,5<|OOQO-E:`-E:`OOQP7+%U7+%UO!AUQRO1G/nO!HoQQO1G/pO!HtQQO1G/rO!HyQQO1G/sOOQP1G2s1G2sO!IgQSO1G2PO!ItQSO1G2PO!JRQSO<<K_OOQP<<K_<<K_OOQO1G2P1G2PO!JYQSO1G2POOQP1G2T1G2TO!JaQSO1G2TOOQP<<Ki<<KiOOQP<<Kb<<KbP!JhQRO'#GcOOQO,5<{,5<{OOQP7+%R7+%RO!JpQRO7+%ROOQO-E:_-E:_OOQP7+%Y7+%YOOQP7+%[7+%[OOQP7+%^7+%^OOQP7+%_7+%_OOQPAN@yAN@yO>gQRO7+'kO>gQRO7+'oOOQP<<Hm<<HmP!J{QRO'#GaO!KTQSO<<KVO!K[QSO<<KZOOQOAN@qAN@qOOQPAN@uAN@u",
+  stateData: "!Kc~O%[OS!OOS~OP[O^QO_QO`QOaQObQOcQOdQOeQOfQOgQOhQOiQOjQOkQOqVOrVO!V^O%XSO%YSO%^XO%bTO%cTO%dSO%e_O%f`O%gaO%hbO%icO%jdO%keO%lfO%mgO%nhO%oiO%pjO%qkO%rlO%smO%tnO%uoO%vpO%wqO%xrO%ysO%ztO%{uO%|vO%}wO&OxO&PyO&QzO&R{O&S|O&T}O&U!OO&V!PO&W!QO&X!RO&Y!SO&Z!TO&[!UO&]!VO&^!WO&_!XO&`!YO&a!ZO&b![O&c!]O&d!^O&e!_O&f!`O&g!aO&h!bO&i!cO&j!dO&k!eO&l!fO&m!gO&n!hO&o!iO&p!jO&q!kO&r!lO&s!mO&t!nO&u!oO&v!pO&w!qO&x!rO&y!sO&z!tO&{!uO&|!vO&}!wO'O!xO'P!yO'Q!zO'R!{O'S!|O'T!}O'U#OO'V#PO'W#QO'X#RO'Y#SO'Z#TO'[#UO']#VO'^#WO'_#XO'cZO~OP#YO~Ol#ZOm#ZO%^#[O~O%X#_O%Y#_O%d#_OP$nX^$nX_$nX`$nXa$nXb$nXc$nXd$nXe$nXf$nXg$nXh$nXi$nXj$nXk$nXq$nXr$nX!V$nX%X$nX%Y$nX%^$nX%b$nX%c$nX%d$nX%e$nX%f$nX%g$nX%h$nX%i$nX%j$nX%k$nX%l$nX%m$nX%n$nX%o$nX%p$nX%q$nX%r$nX%s$nX%t$nX%u$nX%v$nX%w$nX%x$nX%y$nX%z$nX%{$nX%|$nX%}$nX&O$nX&P$nX&Q$nX&R$nX&S$nX&T$nX&U$nX&V$nX&W$nX&X$nX&Y$nX&Z$nX&[$nX&]$nX&^$nX&_$nX&`$nX&a$nX&b$nX&c$nX&d$nX&e$nX&f$nX&g$nX&h$nX&i$nX&j$nX&k$nX&l$nX&m$nX&n$nX&o$nX&p$nX&q$nX&r$nX&s$nX&t$nX&u$nX&v$nX&w$nX&x$nX&y$nX&z$nX&{$nX&|$nX&}$nX'O$nX'P$nX'Q$nX'R$nX'S$nX'T$nX'U$nX'V$nX'W$nX'X$nX'Y$nX'Z$nX'[$nX']$nX'^$nX'_$nX'c$nX~OX#fOY#`OZ#`O[#`O]#`On#cOo#dOp#cOy#hOz#gO!Y#`O!b#`O!c#`O!d#`O!e#aO!f#aO!g#bO!h#bO!i#bO!j#bO!k#bO!l#bO!m#bO!n#bO%Q#iO'`#eO~OQ#nO!V#mO'd#pO~O'cZOX$wXY$wXZ$wX[$wX]$wXn$wXo$wXp$wXy$wXz$wX!Y$wX!b$wX!c$wX!d$wX!e$wX!f$wX!g$wX!h$wX!i$wX!j$wX!k$wX!l$wX!m$wX!n$wX%Q$wX%W$wX'`$wX%`$wX%_$wX~O%^#sO~O%`#uO~PYOl#ZOm#ZOX!QaY!QaZ!Qa[!Qa]!Qan!Qao!Qap!Qay!Qaz!Qa!Y!Qa!b!Qa!c!Qa!d!Qa!e!Qa!f!Qa!g!Qa!h!Qa!i!Qa!j!Qa!k!Qa!l!Qa!m!Qa!n!Qa%Q!Qa%W!Qa'`!Qa%`!Qa%_!Qa~OS#xOT#yOU#yO{#zO|#{O}#|OP%aP^%aP_%aP`%aPa%aPb%aPc%aPd%aPe%aPf%aPg%aPh%aPi%aPj%aPk%aPq%aPr%aP!V%aP%X%aP%Y%aP%^%aP%b%aP%c%aP%d%aP%e%aP%f%aP%g%aP%h%aP%i%aP%j%aP%k%aP%l%aP%m%aP%n%aP%o%aP%p%aP%q%aP%r%aP%s%aP%t%aP%u%aP%v%aP%w%aP%x%aP%y%aP%z%aP%{%aP%|%aP%}%aP&O%aP&P%aP&Q%aP&R%aP&S%aP&T%aP&U%aP&V%aP&W%aP&X%aP&Y%aP&Z%aP&[%aP&]%aP&^%aP&_%aP&`%aP&a%aP&b%aP&c%aP&d%aP&e%aP&f%aP&g%aP&h%aP&i%aP&j%aP&k%aP&l%aP&m%aP&n%aP&o%aP&p%aP&q%aP&r%aP&s%aP&t%aP&u%aP&v%aP&w%aP&x%aP&y%aP&z%aP&{%aP&|%aP&}%aP'O%aP'P%aP'Q%aP'R%aP'S%aP'T%aP'U%aP'V%aP'W%aP'X%aP'Y%aP'Z%aP'[%aP']%aP'^%aP'_%aP'c%aP~Ou$^Ov$^Ow$_Ox$_O%X$ZO%Y$ZO%^$`O%b$YO%c$YO%d$ZO~Ou$dOv$dOw$eOx$eO%X$ZO%Y$ZO%^$fO%b$YO%c$YO%d$ZO~O%XSO%YSO%b$hO%c$hO%dSO~Os$iOt$iO~P?yO%`$lO~P0eO!Y#`OX$vaY$vaZ$va[$va]$van$vao$vap$vay$vaz$va!b$va!c$va!d$va!e$va!f$va!g$va!h$va!i$va!j$va!k$va!l$va!m$va!n$va%Q$va%W$va'`$va%`$va%_$va~O!n$mO${$mO$|$mO$}$mO~O!n$mO${$mO$|$mO$}$mO%_$pO'd$rO~OR$tO!V#mO%`$sO~O%_$uO%`$wO~P0eO%^$yO~O%^$zO~O%^${O~OP!]X^!]X_!]X`!]Xa!]Xb!]Xc!]Xd!]Xe!]Xf!]Xg!]Xh!]Xi!]Xj!]Xk!]Xq!]Xr!]X!V!]X%X!]X%Y!]X%^!]X%b!]X%c!]X%d!]X%e!]X%f!]X%g!]X%h!]X%i!]X%j!]X%k!]X%l!]X%m!]X%n!]X%o!]X%p!]X%q!]X%r!]X%s!]X%t!]X%u!]X%v!]X%w!]X%x!]X%y!]X%z!]X%{!]X%|!]X%}!]X&O!]X&P!]X&Q!]X&R!]X&S!]X&T!]X&U!]X&V!]X&W!]X&X!]X&Y!]X&Z!]X&[!]X&]!]X&^!]X&_!]X&`!]X&a!]X&b!]X&c!]X&d!]X&e!]X&f!]X&g!]X&h!]X&i!]X&j!]X&k!]X&l!]X&m!]X&n!]X&o!]X&p!]X&q!]X&r!]X&s!]X&t!]X&u!]X&v!]X&w!]X&x!]X&y!]X&z!]X&{!]X&|!]X&}!]X'O!]X'P!]X'Q!]X'R!]X'S!]X'T!]X'U!]X'V!]X'W!]X'X!]X'Y!]X'Z!]X'[!]X']!]X'^!]X'_!]X'c!]X~O}#|O~PDSO|#{O~PDSO{#zO|#{O}#|OP%aX^%aX_%aX`%aXa%aXb%aXc%aXd%aXe%aXf%aXg%aXh%aXi%aXj%aXk%aXq%aXr%aX!V%aX%X%aX%Y%aX%^%aX%b%aX%c%aX%d%aX%e%aX%f%aX%g%aX%h%aX%i%aX%j%aX%k%aX%l%aX%m%aX%n%aX%o%aX%p%aX%q%aX%r%aX%s%aX%t%aX%u%aX%v%aX%w%aX%x%aX%y%aX%z%aX%{%aX%|%aX%}%aX&O%aX&P%aX&Q%aX&R%aX&S%aX&T%aX&U%aX&V%aX&W%aX&X%aX&Y%aX&Z%aX&[%aX&]%aX&^%aX&_%aX&`%aX&a%aX&b%aX&c%aX&d%aX&e%aX&f%aX&g%aX&h%aX&i%aX&j%aX&k%aX&l%aX&m%aX&n%aX&o%aX&p%aX&q%aX&r%aX&s%aX&t%aX&u%aX&v%aX&w%aX&x%aX&y%aX&z%aX&{%aX&|%aX&}%aX'O%aX'P%aX'Q%aX'R%aX'S%aX'T%aX'U%aX'V%aX'W%aX'X%aX'Y%aX'Z%aX'[%aX']%aX'^%aX'_%aX'c%aX~OT#yOU#yO~PKrO!Y%UO!b%UO!c%UO!d%UO!e%VO!f%VO~O'a%WO'b%XO~P!%gO%^%ZO~O%^%[O~O%^%_O~O%^%`O~O%X#_O%Y#_O%d#_O~O%^%bO~O!V%cO~O!V%dO~OQ#nO!V#mO'd%gO~O%_%hO'd%gO~O%_%jO%`%lO~O%_$uO%`%oO~OV%pOW%pOP![a^![a_![a`![aa![ab![ac![ad![ae![af![ag![ah![ai![aj![ak![aq![ar![a{![a|![a}![a!V![a%X![a%Y![a%^![a%b![a%c![a%d![a%e![a%f![a%g![a%h![a%i![a%j![a%k![a%l![a%m![a%n![a%o![a%p![a%q![a%r![a%s![a%t![a%u![a%v![a%w![a%x![a%y![a%z![a%{![a%|![a%}![a&O![a&P![a&Q![a&R![a&S![a&T![a&U![a&V![a&W![a&X![a&Y![a&Z![a&[![a&]![a&^![a&_![a&`![a&a![a&b![a&c![a&d![a&e![a&f![a&g![a&h![a&i![a&j![a&k![a&l![a&m![a&n![a&o![a&p![a&q![a&r![a&s![a&t![a&u![a&v![a&w![a&x![a&y![a&z![a&{![a&|![a&}![a'O![a'P![a'Q![a'R![a'S![a'T![a'U![a'V![a'W![a'X![a'Y![a'Z![a'[![a']![a'^![a'_![a'c![a~O{#zO|#{O}#|OP%aa^%aa_%aa`%aaa%aab%aac%aad%aae%aaf%aag%aah%aai%aaj%aak%aaq%aar%aa!V%aa%X%aa%Y%aa%^%aa%b%aa%c%aa%d%aa%e%aa%f%aa%g%aa%h%aa%i%aa%j%aa%k%aa%l%aa%m%aa%n%aa%o%aa%p%aa%q%aa%r%aa%s%aa%t%aa%u%aa%v%aa%w%aa%x%aa%y%aa%z%aa%{%aa%|%aa%}%aa&O%aa&P%aa&Q%aa&R%aa&S%aa&T%aa&U%aa&V%aa&W%aa&X%aa&Y%aa&Z%aa&[%aa&]%aa&^%aa&_%aa&`%aa&a%aa&b%aa&c%aa&d%aa&e%aa&f%aa&g%aa&h%aa&i%aa&j%aa&k%aa&l%aa&m%aa&n%aa&o%aa&p%aa&q%aa&r%aa&s%aa&t%aa&u%aa&v%aa&w%aa&x%aa&y%aa&z%aa&{%aa&|%aa&}%aa'O%aa'P%aa'Q%aa'R%aa'S%aa'T%aa'U%aa'V%aa'W%aa'X%aa'Y%aa'Z%aa'[%aa']%aa'^%aa'_%aa'c%aa~O!Y#`OX!Xqn!Xqo!Xqp!Xqy!Xqz!Xq!e!Xq!f!Xq!g!Xq!h!Xq!i!Xq!j!Xq!k!Xq!l!Xq!m!Xq!n!Xq%Q!Xq%W!Xq'`!Xq%`!Xq%_!Xq~OY!XqZ!Xq[!Xq]!Xq!b!Xq!c!Xq!d!Xq~P!7UOY#`OZ#`O[#`O]#`O!b#`O!c#`O!d#`O~P!7UOY#`OZ#`O[#`O]#`O!Y#`O!b#`O!c#`O!d#`O!e#aO!f#aOX!Xqn!Xqo!Xqp!Xqy!Xqz!Xq%Q!Xq%W!Xq'`!Xq%`!Xq%_!Xq~O!g!Xq!h!Xq!i!Xq!j!Xq!k!Xq!l!Xq!m!Xq!n!Xq~P!9pO!g#bO!h#bO!i#bO!j#bO!k#bO!l#bO!m#bO!n#bO~P!9pOY#`OZ#`O[#`O]#`On#cOp#cO!Y#`O!b#`O!c#`O!d#`O!e#aO!f#aO!g#bO!h#bO!i#bO!j#bO!k#bO!l#bO!m#bO!n#bO~OX!Xqo!Xqy!Xqz!Xq%Q!Xq%W!Xq'`!Xq%`!Xq%_!Xq~P!<_O'a%xO~P>gO!Y%UO!b$ma!c$ma!d$ma!e$ma!f$ma'a$ma'b$ma%`$ma%_$ma~O%`%yO~O%`%yO~P!%gO%`%{O~O%`%{O~P!%gO%`%}O~O!n$mO${$mO$|$mO$}$mO%_%Va'd%Va~OQ#nO!V#mO'd&OO~OR&QO!V#mO%`&RO~O%_&SO%`&RO~O%_%Ua%`%Ua~P0eO%^#sOP![i^![i_![i`![ia![ib![ic![id![ie![if![ig![ih![ii![ij![ik![iq![ir![i{![i|![i}![i!V![i%X![i%Y![i%b![i%c![i%d![i%e![i%f![i%g![i%h![i%i![i%j![i%k![i%l![i%m![i%n![i%o![i%p![i%q![i%r![i%s![i%t![i%u![i%v![i%w![i%x![i%y![i%z![i%{![i%|![i%}![i&O![i&P![i&Q![i&R![i&S![i&T![i&U![i&V![i&W![i&X![i&Y![i&Z![i&[![i&]![i&^![i&_![i&`![i&a![i&b![i&c![i&d![i&e![i&f![i&g![i&h![i&i![i&j![i&k![i&l![i&m![i&n![i&o![i&p![i&q![i&r![i&s![i&t![i&u![i&v![i&w![i&x![i&y![i&z![i&{![i&|![i&}![i'O![i'P![i'Q![i'R![i'S![i'T![i'U![i'V![i'W![i'X![i'Y![i'Z![i'[![i']![i'^![i'_![i'c![i~O%`&VO~O%`&WO~O%`&XO~O!Y%UO!e$mi!f$mi'a$mi'b$mi%`$mi%_$mi~O!b$mi!c$mi!d$mi~P!IOO!b%UO!c%UO!d%UO~P!IOO'a&YO~P!%gO%_&ZO~P!%gO%_&[O~P!%gOQ#nO!V#mO~OR&QO!V#mO%`&]O~OR&QO!V#mO~O%`&aO~P!%gO%`&bO~P!%gO",
+  goto: "-[%bPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP%c%o%{&R&[P&l%cP&u&|'W'f'p(Y(gPPPPPPPPPPPPP%c(t)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q)Q%c)^*P*n%c+P%c%c%c%c%c%c+V+f+nPPP+f%cP+uP+x,O,UPPPPP,]PPP,{e^OXY#[$T$U$V$W$X$ueROXY#[$T$U$V$W$X$uQ#]RR#w#^Q#t#ZQ$x#yR&U%pQ#oZQ$t#sU%e$p%h&PV&Q%j&S&^Q#^RQ#jWR#w#]Z$S#`#a#b#c#dY$R#`#a#b#c#dR%O$SY$Q#`#a#b#c#dS$}$R$SR%t%Oa#}#`#a#b#c#d$R$S%Od^OXY#[$T$U$V$W$X$uQ$j#iQ%q$yQ%r$zR%s${`$O#`#a#b#c#d$R$S%OR$|$P`$P#`#a#b#c#d$R$S%OR$|$OeWOXY#[$T$U$V$W$X$ueVOXY#[$T$U$V$W$X$uQ$[#eQ%Y$]Q%]$`Q%a$fQ%u%UQ%v%VQ%w%XQ%z%[Q%|%`Q&_&ZR&`&[dYOXY#[$T$U$V$W$X$uf$]#e$]$`$f%U%V%X%[%`&Z&[T$b#f$bf$a#e$]$`$f%U%V%X%[%`&Z&[T$g#f$bQ$c#fR%^$bd]OXY#[$T$U$V$W$X$uR#r[Q#qZV%f$p%h&PQ$n#nT$o#o%eR$k#iQ%k$tR&T%kQ$v#vR%n$vS$q#o#qR%i$qQUOQ#kXQ#lYQ#v#[Q%P$TQ%Q$UQ%R$VQ%S$WQ%T$XR%m$uQ$T#`Q$U#aQ$V#bQ$W#cR$X#d",
+  nodeNames: "\u26A0 Identifier LabelName LabelName Bool Ignoring On GroupLeft GroupRight Offset Atan2 BitAnd BitOr BitXor Avg Bottomk Count CountValues Group Max Min Quantile LimitK LimitRatio Stddev Stdvar Sum Topk By Without And Or Unless StartFn EndFn AtStart AtEnd DurationStep DurationRange DurationMinOf DurationMaxOf Smoothed Anchored Fill FillLeft FillRight LineComment PromQL AggregateExpr AggregateOp AggregateModifier GroupingLabels QuotedLabelName StringLiteral FunctionCallBody BinaryExpr Pow BoolModifier MatchingModifierClause FillModifier FillClause NumberDurationLiteral FillLeftClause FillRightClause Mul Div Mod Add Sub Eql Gte Gtr TrimUpper TrimLower Lte Lss Neq FunctionCall FunctionIdentifier AbsentOverTime Absent Abs Acos Acosh Asin Asinh Atan Atanh AvgOverTime Ceil Changes Clamp ClampMax ClampMin Cos Cosh CountOverTime DaysInMonth DayOfMonth DayOfWeek DayOfYear Deg Delta Deriv Exp FirstOverTime Floor HistogramCount HistogramFraction HistogramQuantile HistogramQuantiles HistogramStdDev HistogramStdVar HistogramSum HistogramAvg DoubleExponentialSmoothing Hour Idelta Increase Info Integral Irate LabelReplace LabelJoin LastOverTime Ln Log10 Log2 MadOverTime MaxOverTime MinOverTime TsOfFirstOverTime TsOfMaxOverTime TsOfMinOverTime TsOfLastOverTime Minute Month Pi PredictLinear PresentOverTime QuantileOverTime Rad Rate Resets Round Scalar Sgn Sin Sinh Sort SortDesc SortByLabel SortByLabelDesc StartTimestamp Range Step Sqrt StddevOverTime StdvarOverTime SumOverTime Tan Tanh Timestamp Time Vector Year MatrixSelector DurationExpr UnaryOp NumberDurationLiteralInDurationContext OffsetExpr OffsetDurationExpr AnchoredExpr SmoothedExpr ParenExpr SubqueryExpr UnaryExpr VectorSelector LabelMatchers UnquotedLabelMatcher MatchOp EqlSingle EqlRegex NeqRegex QuotedLabelMatcher StepInvariantExpr At AtModifierPreprocessors MetricName",
+  maxTerm: 296,
   nodeProps: [
-    ["group", -14, 38, 44, 46, 52, 68, 157, 165, 167, 168, 169, 170, 171, 172, 180, "Expr"]
+    ["group", -14, 48, 53, 55, 61, 77, 166, 170, 172, 173, 174, 175, 176, 177, 185, "Expr"]
   ],
   propSources: [promQLHighLight],
-  skippedNodes: [0, 36],
+  skippedNodes: [0, 46],
   repeatNodeCount: 3,
-  tokenData: "4{~RwX^#lpq#lqr$ars$tst&luv'Twx'Yxy({yz)Qz{)V{|)[|})c}!O)h!O!P)o!P!Q*u!Q!R*z!R![+u![!]1O!^!_1z!_!`2a!`!a2v!b!c3]!c!}3b!}#O3x#P#Q3}#Q#R4S#R#S3b#S#T4X#T#o3b#o#p4q#q#r4v#y#z#l$f$g#l#BY#BZ#l$IS$I_#l$I|$JO#l$JT$JU#l$KV$KW#l&FU&FV#l~#qY%V~X^#lpq#l#y#z#l$f$g#l#BY#BZ#l$IS$I_#l$I|$JO#l$JT$JU#l$KV$KW#l&FU&FV#l~$dQ!_!`$j#r#s$o~$oO!e~~$tO$x~~$yW|~OY$tZr$trs%cs#O$t#O#P%h#P;'S$t;'S;=`&f<%lO$t~%hO|~~%kRO;'S$t;'S;=`%t;=`O$t~%yX|~OY$tZr$trs%cs#O$t#O#P%h#P;'S$t;'S;=`&f;=`<%l$t<%lO$t~&iP;=`<%l$t~&qSt~OY&lZ;'S&l;'S;=`&}<%lO&l~'QP;=`<%l&l~'YO!Z~~'_W|~OY'YZw'Ywx%cx#O'Y#O#P'w#P;'S'Y;'S;=`(u<%lO'Y~'zRO;'S'Y;'S;=`(T;=`O'Y~(YX|~OY'YZw'Ywx%cx#O'Y#O#P'w#P;'S'Y;'S;=`(u;=`<%l'Y<%lO'Y~(xP;=`<%l'Y~)QO%X~~)VO%Z~~)[O!X~V)cO%^P![U~)hO%Y~V)oO%]P!]U~)rP!Q![)u~)zS%_~!Q![)u!g!h*W#R#S)o#X#Y*W~*ZR{|*d}!O*d!Q![*j~*gP!Q![*j~*oQ%_~!Q![*j#R#S*d~*zO!Y~~+P[%_~!O!P)o!Q![+u!g!h*W#R#S,m#W#X-X#X#Y*W#[#]-p#a#b.U#g#h.x#k#l/Z#l#m0d#m#n/u~+zZ%_~!O!P)o!Q![+u!g!h*W#R#S,m#W#X-X#X#Y*W#[#]-p#a#b.U#g#h.x#k#l/Z#m#n/u~,pP!Q![,s~,xT%_~!O!P)o!Q![,s!g!h*W#R#S,m#X#Y*W~-^P%_~!Q![-a~-dS!Q![-a#[#]-p#a#b.U#g#h.x~-uP%_~!Q![-x~-{R!Q![-x#a#b.U#g#h.x~.ZQ%_~!Q![.a#g#h.s~.dR!Q![.a#a#b.m#g#h.x~.pP#g#h.s~.xO%_~~.}P%_~!Q![/Q~/TQ!Q![/Q#a#b.m~/`P%_~!Q![/c~/fT!Q![/c#W#X-X#[#]-p#a#b.U#g#h.x~/zP%_~!Q![/}~0QU!Q![/}#W#X-X#[#]-p#a#b.U#g#h.x#k#l/Z~0gR!Q![0p!c!i0p#T#Z0p~0uR%_~!Q![0p!c!i0p#T#Z0pV1VT'^S!iR!Q![1f![!]1f!c!}1f#R#S1f#T#o1fR1kT!iR!Q![1f![!]1f!c!}1f#R#S1f#T#o1f~2PQ!d~!P!Q2V!_!`2[~2[O!a~~2aO!c~~2fQ$vP!_!`2l#r#s2qQ2qO!^Q~2vO$w~~2{Q!`~!P!Q3R!_!`3W~3WO!b~~3]O!_~~3bO${~V3iT!iRzS!Q![3b![!]1f!c!}3b#R#S3b#T#o3b~3}O'Y~~4SO']~~4XO!P~~4[TO#S4X#S#T%c#T;'S4X;'S;=`4k<%lO4X~4nP;=`<%l4X~4vO'_~~4{O'`~",
-  tokenizers: [0, 1, 2],
-  topRules: { "PromQL": [0, 37], "MetricName": [1, 183] },
-  specialized: [{ term: 71, get: (value, stack) => specializeIdentifier(value) << 1, external: specializeIdentifier }, { term: 71, get: (value, stack) => extendIdentifier(value, stack) << 1 | 1, external: extendIdentifier, extend: true }, { term: 71, get: (value) => spec_Identifier[value] || -1 }],
+  tokenData: "4Y~RtX^#cpq#cqr$Wrs$kst&cuv&zwx'Pxy(ryz(wz{(|{|)R|})Y}!O)_!O!P)f!P!Q*l!Q!R*q!R![+}![!]1j!^!_1o!_!`2U!`!a2k!b!c3Q!}#O3V#P#Q3[#Q#R3a#S#T3f#o#p4O#q#r4T#y#z#c$f$g#c#BY#BZ#c$IS$I_#c$I|$JO#c$JT$JU#c$KV$KW#c&FU&FV#c~#hY%[~X^#cpq#c#y#z#c$f$g#c#BY#BZ#c$IS$I_#c$I|$JO#c$JT$JU#c$KV$KW#c&FU&FV#c~$ZQ!_!`$a#r#s$f~$fO!n~~$kO$}~~$pW!V~OY$kZr$krs%Ys#O$k#O#P%_#P;'S$k;'S;=`&]<%lO$k~%_O!V~~%bRO;'S$k;'S;=`%k;=`O$k~%pX!V~OY$kZr$krs%Ys#O$k#O#P%_#P;'S$k;'S;=`&];=`<%l$k<%lO$k~&`P;=`<%l$k~&hS!O~OY&cZ;'S&c;'S;=`&t<%lO&c~&wP;=`<%l&c~'PO!d~~'UW!V~OY'PZw'Pwx%Yx#O'P#O#P'n#P;'S'P;'S;=`(l<%lO'P~'qRO;'S'P;'S;=`'z;=`O'P~(PX!V~OY'PZw'Pwx%Yx#O'P#O#P'n#P;'S'P;'S;=`(l;=`<%l'P<%lO'P~(oP;=`<%l'P~(wO%^~~(|O%`~~)RO!b~R)YO%cP!eQ~)_O%_~R)fO%bP!fQ~)iP!Q![)l~)qS%d~!Q![)l!g!h)}#R#S)f#X#Y)}~*QR{|*Z}!O*Z!Q![*a~*^P!Q![*a~*fQ%d~!Q![*a#R#S*Z~*qO!c~~*v]%d~!O!P+o!Q![+}!g!h)}!z!{0l#R#S,u#W#X-a#X#Y)}#[#]-x#a#b.^#g#h/Q#k#l/c#l#m0l#m#n/}~+tR%d~!Q![)l!g!h)}#X#Y)}~,SZ%d~!O!P+o!Q![+}!g!h)}#R#S,u#W#X-a#X#Y)}#[#]-x#a#b.^#g#h/Q#k#l/c#m#n/}~,xP!Q![,{~-QT%d~!O!P+o!Q![,{!g!h)}#R#S,u#X#Y)}~-fP%d~!Q![-i~-lS!Q![-i#[#]-x#a#b.^#g#h/Q~-}P%d~!Q![.Q~.TR!Q![.Q#a#b.^#g#h/Q~.cQ%d~!Q![.i#g#h.{~.lR!Q![.i#a#b.u#g#h/Q~.xP#g#h.{~/QO%d~~/VP%d~!Q![/Y~/]Q!Q![/Y#a#b.u~/hP%d~!Q![/k~/nT!Q![/k#W#X-a#[#]-x#a#b.^#g#h/Q~0SP%d~!Q![0V~0YU!Q![0V#W#X-a#[#]-x#a#b.^#g#h/Q#k#l/c~0oS!Q![0{!c!i0{#R#S1^#T#Z0{~1QS%d~!Q![0{!c!i0{#R#S1^#T#Z0{~1aR!Q![0{!c!i0{#T#Z0{~1oO'b~~1tQ!m~!P!Q1z!_!`2P~2PO!j~~2UO!l~~2ZQ${P!_!`2a#r#s2fQ2fO!gQ~2kO$|~~2pQ!i~!P!Q2v!_!`2{~2{O!k~~3QO!h~~3VO%Q~~3[O'`~~3aO'a~~3fO!Y~~3iTO#S3f#S#T%Y#T;'S3f;'S;=`3x<%lO3f~3{P;=`<%l3f~4TO'c~~4YO'd~",
+  tokenizers: [names, 0, 1],
+  topRules: { "PromQL": [0, 47], "MetricName": [1, 188] },
+  specialized: [{ term: 1, get: (value, stack) => specializeIdentifier(value) << 1, external: specializeIdentifier }, { term: 1, get: (value, stack) => extendIdentifier(value, stack) << 1 | 1, external: extendIdentifier, extend: true }, { term: 1, get: (value) => spec_Identifier[value] || -1 }],
   tokenPrec: 0
 });
 
@@ -11639,15 +11715,15 @@ var clone = (l) => ({
   must: new Set(l.must),
   fixed: new Map(l.fixed)
 });
-function drop(l, names) {
-  for (const n of names) {
+function drop(l, names2) {
+  for (const n of names2) {
     l.may.delete(n);
     l.must.delete(n);
     l.fixed.delete(n);
   }
 }
-function keepOnly(l, names) {
-  const keep = new Set(names);
+function keepOnly(l, names2) {
+  const keep = new Set(names2);
   return {
     known: true,
     may: new Set([...l.may].filter((n) => keep.has(n))),
@@ -12984,8 +13060,8 @@ var short = (s, max = 80) => {
   return one.length > max ? `${one.slice(0, max - 1)}\u2026` : one;
 };
 function describe(l) {
-  const names = [...l.may].sort();
-  return names.length ? names.join(", ") : "no labels";
+  const names2 = [...l.may].sort();
+  return names2.length ? names2.join(", ") : "no labels";
 }
 function labelFinding(name2, i) {
   switch (i.kind) {
